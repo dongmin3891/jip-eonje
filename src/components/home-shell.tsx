@@ -24,6 +24,7 @@ const PANEL_HEIGHTS: Record<PanelSize, string> = {
 };
 
 type HomeShellProps = {
+  traffic?: React.ReactNode;
   mapKey: string;
   hasRentKey: boolean;
 };
@@ -56,7 +57,7 @@ function updateComplexUrl(id: string | null, replace = false) {
   window.history[replace ? "replaceState" : "pushState"](null, "", url);
 }
 
-export function HomeShell({ mapKey, hasRentKey }: HomeShellProps) {
+export function HomeShell({ mapKey, hasRentKey, traffic }: HomeShellProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [lastViewedId, setLastViewedId] = useState<string | null>(null);
   const [mobileView, setMobileView] = useState<"list" | "map">("list");
@@ -326,6 +327,7 @@ export function HomeShell({ mapKey, hasRentKey }: HomeShellProps) {
           </div>
         </aside>
       </div>
+      {traffic}
     </div>
   );
 }

@@ -29,6 +29,9 @@ spec:
           ports:
             - name: http
               containerPort: 3000
+          env:
+            - name: JIP_TRAFFIC_API_URL
+              value: http://web-analytics.web-analytics.svc.cluster.local/api/traffic/jip-eonje
           envFrom:
             - secretRef:
                 name: jip-eonje-env

@@ -152,3 +152,7 @@ curl -fsS https://jip.ddongmy.com/api/health
 | 상태 확인은 성공하지만 계약 조회 실패 | 외부 API 응답과 [오류 코드](development.md#오류-응답) |
 
 롤백은 Git에서 `k8s/deployment.yaml`의 이미지 태그를 GHCR에 남아 있는 이전 정상 SHA로 되돌리고 커밋·push하는 방식으로 진행합니다. Argo CD의 동기화와 rollout 결과를 확인하세요. `kubectl rollout undo`만 실행하면 `selfHeal`이 Git의 이미지로 다시 맞출 수 있습니다.
+
+## 방문 통계
+
+운영 Deployment의 `JIP_TRAFFIC_API_URL`은 클러스터 내부의 집언제 통계 API를 가리킨다. 홈 하단에 오늘 방문과 수집 시작 이후 누적 방문을 표시한다. 최근 30일은 전체 기간의 값이 있을 때 표시한다. 통계 조회는 서버에서 진행하며 지도와 검색은 독립적으로 렌더링한다.
