@@ -24,7 +24,7 @@ spec:
         - name: ghcr-pull
       containers:
         - name: web
-          image: ghcr.io/dongmin3891/jip-eonje:c94a6206e391543c45247ada8696f9e683a7f7e3
+          image: ghcr.io/dongmin3891/jip-eonje:1a2611a5688d0cb415a484c3e7556bdab2c729e2
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
