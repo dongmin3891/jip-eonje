@@ -1,11 +1,11 @@
 /** @jest-environment node */
 
 jest.mock("server-only", () => ({}));
-jest.mock("@/lib/rent/molit-client", () => ({ fetchMolitMonth: jest.fn() }));
+jest.mock("./molit-client", () => ({ fetchMolitMonth: jest.fn() }));
 
-import { getComplex } from "@/lib/complexes";
-import { getRentContracts } from "@/lib/rent/molit";
-import { fetchMolitMonth } from "@/lib/rent/molit-client";
+import { getComplex } from "../complexes";
+import { getRentContracts } from "./molit";
+import { fetchMolitMonth } from "./molit-client";
 
 const loadMonth = jest.mocked(fetchMolitMonth);
 const months = Array.from({ length: 36 }, (_, index) =>
