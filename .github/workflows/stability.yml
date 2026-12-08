@@ -55,8 +55,19 @@ jobs:
           mv kind-linux-amd64 kind
           ./kind create cluster --name jip-stability --kubeconfig "$KUBECONFIG" --image kindest/node:v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a --wait 180s
           ./kind load docker-image jip-stability:local --name jip-stability
-      - name: Run isolated HTTP and Kubernetes measurements
-        run: python3 scripts/stability/run.py
+      - name: Run normal and stress profiles on separate fresh pods
+        shell: bash
+        run: |
+          set +e
+          python3 scripts/stability/run.py normal
+          normal=$?
+          # The workflow owns this disposable cluster and namespace only.
+          kubectl --context=kind-jip-stability delete namespace jip-stability-normal --ignore-not-found --timeout=90s
+          cleanup=$?
+          if [ "$cleanup" -ne 0 ]; then exit "$cleanup"; fi
+          python3 scripts/stability/run.py stress
+          stress=$?
+          if [ "$normal" -ne 0 ] || [ "$stress" -ne 0 ]; then exit 1; fi
       - name: Upload raw measurements
         if: always()
         uses: actions/upload-artifact@v4

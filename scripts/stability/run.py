@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run only in the dedicated kind cluster, with synthetic MOLIT XML and no production secrets."""
+import calendar
 import concurrent.futures
 import datetime
 import hashlib
@@ -8,14 +9,22 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import urllib.parse
 
-OUT = Path("stability-results")
-OUT.mkdir(exist_ok=True)
-NS = "jip-stability"
+PROFILE = sys.argv[1] if len(sys.argv) == 2 else ""
+if PROFILE not in ("normal", "stress"):
+    raise SystemExit("usage: run.py normal|stress")
+OUT = Path("stability-results") / PROFILE
+OUT.mkdir(parents=True, exist_ok=True)
+NS = f"jip-stability-{PROFILE}"
+FIXTURE_DELAY_MS = 100 if PROFILE == "normal" else 5
+COLD_EXPECTED = {}
+REPEAT_EXPECTED = {}
+
 K = ["kubectl", "--context=kind-jip-stability"]
 BASE = "http://127.0.0.1:14317"
 LOCK = threading.Lock()
@@ -57,8 +66,20 @@ def capture(name, args):
         return False
 
 
-def request(target, year, client, scenario):
-    query = urllib.parse.urlencode({"complexId": target["id"], "from": f"{year}-01-01", "to": f"{year+2}-12-31"})
+def month_range(month_count, end_offset):
+    # End at the last completed calendar month in KST.
+    today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).date()
+    end_index = today.year * 12 + today.month - 2 - end_offset
+    start_index = end_index - month_count + 1
+    sy, sm = divmod(start_index, 12)
+    ey, em = divmod(end_index, 12)
+    return (f"{sy:04d}-{sm+1:02d}-01",
+            f"{ey:04d}-{em+1:02d}-{calendar.monthrange(ey, em+1)[1]:02d}")
+
+
+def request(target, year, client, scenario, month_count, end_offset):
+    start, end = month_range(month_count, end_offset) if year is None else (f"{year}-01-01", f"{year+2}-12-31")
+    query = urllib.parse.urlencode({"complexId": target["id"], "from": start, "to": end})
     started = stamp()
     with tempfile.NamedTemporaryFile() as body:
         r = cmd(["curl", "--noproxy", "*", "--http1.1", "--silent", "--show-error",
@@ -75,7 +96,8 @@ def request(target, year, client, scenario):
         if not isinstance(data, dict):
             data = {}
         row = {"scenario": scenario, "started_at": started, "finished_at": stamp(),
-               "complex_id": target["id"], "lawdCd": target["lawdCd"], "year": year,
+               "complex_id": target["id"], "lawdCd": target["lawdCd"],
+               "from": start, "to": end, "requested_months": month_count,
                "client": client, "curl_exit": r.returncode,
                "status": int(parts[0]) if len(parts) == 3 else 0,
                "ttfb_ms": float(parts[1]) * 1000 if len(parts) == 3 else None,
@@ -89,11 +111,71 @@ def request(target, year, client, scenario):
     return row
 
 
-def batch(scenario, targets, year, ip_prefix="192.0.2.", offset=0):
+def batch(scenario, targets, year=None, ip_prefix="192.0.2.", offset=0, months=36, end_offset=0):
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets)) as pool:
-        futures = [pool.submit(request, t, year, f"{ip_prefix}{i+1+offset}", scenario)
+        futures = [pool.submit(request, t, year, f"{ip_prefix}{i+1+offset}", scenario,
+                               months if isinstance(months, int) else months[i], end_offset)
                    for i, t in enumerate(targets)]
         return [f.result() for f in futures]
+
+
+def normal_load(targets):
+    # All cold batches use nonoverlapping district/month keys within the last 36 complete months.
+    for count in (1, 3, 12):
+        for index, users in enumerate((1, 5, 10)):
+            cohort = targets[:users]
+            if count == 1:
+                end_offset = index
+            elif count == 3:
+                end_offset = 3 + index * 3
+            elif users == 1:
+                cohort = targets[15:16]
+                end_offset = 0
+            else:
+                end_offset = 12 if users == 5 else 24
+            name = f"normal-{count}mo-{users}"
+            cold_name, repeat_name = f"{name}-cold", f"{name}-repeat"
+            COLD_EXPECTED[cold_name] = users * count
+            # 120 keys exceed the 72-key cache; a repeat is not necessarily warm.
+            if users * count <= 72:
+                REPEAT_EXPECTED[repeat_name] = 0
+            batch(cold_name, cohort, months=count, end_offset=end_offset)
+            batch(repeat_name, cohort, months=count, end_offset=end_offset)
+            time.sleep(2)
+    # Synthetic mixed journey: 70% one month, 20% three months, 10% twelve months.
+    # This is an assumption for testing, not observed user analytics.
+    mix = [1, 1, 3, 1, 1, 12, 1, 1, 3, 1]
+    for users in (5, 10):
+        until = time.monotonic() + 60
+        wave = 0
+        while time.monotonic() < until:
+            periods = [mix[(i + wave * users) % len(mix)] for i in range(users)]
+            cohort = [targets[(i // 2 + wave) % 16] for i in range(users)]
+            batch(f"normal-mixed-{users}", cohort, ip_prefix="198.51.100.", months=periods)
+            wave += 1
+            time.sleep(5)
+
+
+def stress_load(targets):
+    COLD_EXPECTED.update({"cold-single": 180, "same-region-4": 36,
+                          "distinct-4": 144, "distinct-8": 288})
+    REPEAT_EXPECTED["warm-single"] = 0
+    for i in range(5):
+        batch("cold-single", targets[:1], 1990+i*3, offset=i)
+        batch("warm-single", targets[:1], 1990+i*3, offset=i)
+    batch("same-region-4", [targets[0]]*4, 2005)
+    batch("distinct-4", targets[:4], 2008)
+    batch("distinct-8", targets[:8], 2011)
+    batch("distinct-16-overload", targets, 2014)
+    time.sleep(15)
+    until = time.monotonic() + 180
+    wave = 0
+    while time.monotonic() < until:
+        index = (wave % 4)*4
+        batch("soak-4", targets[index:index+4], 2020+(wave//4)%2*3,
+              ip_prefix="198.51.100.", offset=index)
+        wave += 1
+        time.sleep(2)
 
 
 def monitor(pod, node):
@@ -136,7 +218,7 @@ def summarize():
                            "p99_ttfb_ms": percentile(ttfb, .99),
                            "p50_total_ms": percentile(total, .50), "p95_total_ms": percentile(total, .95),
                            "p99_total_ms": percentile(total, .99),
-                           "valid_200": sum(r["contracts"] == 360 and r["months"] == 36 for r in good)}
+                           "valid_200": sum(r["contracts"] == r["requested_months"] * 10 and r["months"] == r["requested_months"] for r in good)}
     write("http-summary.json", summaries)
     print(json.dumps(summaries, ensure_ascii=False), flush=True)
     return summaries
@@ -216,17 +298,54 @@ def main():
         "ts": stamp(), "git_commit": cmd(["git", "rev-parse", "HEAD"]).strip(),
         "pr_head": os.getenv("GITHUB_HEAD_REF"), "runner": os.getenv("RUNNER_OS"),
         "node": "kindest/node:v1.34.0", "image": "jip-stability:local",
-        "fixture": "1000 synthetic XML rows/month, 10 matches, artificial 5ms delay, one page",
-        "requests": "36 complete calendar months; no real upstream credentials; localhost port-forward",
-        "cold": "5 distinct 36-month windows, each immediately followed by one warm repeat",
-        "soak": "at least 180 seconds, 4 concurrent requests per wave, 2s inter-wave delay",
+        "profile": PROFILE,
+        "fixture": f"Separate fixture Pod, actual HTTP over cluster Service, synthetic XML 1000 rows/month, 10 matches, {FIXTURE_DELAY_MS}ms artificial delay, one page",
+        "requests": "no real upstream credentials; localhost port-forward",
+        "normal": "1/3/12 complete calendar months, 1/5/10 concurrent requests, cold and immediate repeat; two 60s mixed stages with 5s think time",
+        "stress": "36 complete calendar months, 1/4/8/16 concurrent requests; at least 180s repeated load",
+        "mix_assumption": "70/20/10 percent 1/3/12 month durations, not measured user behavior",
+        "latency_assumption": "100ms normal / 5ms stress, not measured external MOLIT latency",
+        "cold": "nonoverlapping district/month keys; verify actual fixture request counts",
+        "repeat": "immediate repeat; 12 months x 10 regions exceeds cache capacity",
         "rate_limit": "synthetic client IPs in test address ranges, no operating traffic",
         "percentile": "nearest rank over successful HTTP 200; small samples not SLO evidence",
     })
     capture("versions.txt", K + ["version", "-o", "yaml"])
     cmd(K + ["create", "namespace", NS])
     cmd(K + ["-n", NS, "create", "configmap", "fixture",
-             "--from-file=mock.mjs=scripts/stability/mock.mjs", "--from-file=targets.json=stability-results/targets.json"])
+             "--from-file=mock.mjs=scripts/stability/mock.mjs",
+             "--from-file=server.mjs=scripts/stability/server.mjs",
+             f"--from-file=targets.json={OUT / 'targets.json'}"])
+    labels = {"app": "molit-fixture"}
+    fixture = {
+        "apiVersion": "apps/v1", "kind": "Deployment",
+        "metadata": {"name": "molit-fixture", "namespace": NS},
+        "spec": {"replicas": 1, "selector": {"matchLabels": labels}, "template": {
+            "metadata": {"labels": labels}, "spec": {
+                "automountServiceAccountToken": False,
+                "volumes": [{"name": "fixture", "configMap": {"name": "fixture"}}],
+                "containers": [{"name": "fixture", "image": "jip-stability:local",
+                                "imagePullPolicy": "Never",
+                                "command": ["node", "/fixture/server.mjs"],
+                                "env": [{"name": "FIXTURE_DELAY_MS", "value": str(FIXTURE_DELAY_MS)}],
+                                "ports": [{"containerPort": 8080}],
+                                "readinessProbe": {"httpGet": {"path": "/health", "port": 8080},
+                                                   "periodSeconds": 2},
+                                "securityContext": {"runAsNonRoot": True, "runAsUser": 1000,
+                                                    "allowPrivilegeEscalation": False,
+                                                    "capabilities": {"drop": ["ALL"]}},
+                                "resources": {"requests": {"cpu": "100m", "memory": "64Mi"},
+                                              "limits": {"cpu": "1000m", "memory": "256Mi"}},
+                                "volumeMounts": [{"name": "fixture", "mountPath": "/fixture", "readOnly": True}]}]
+            }
+        }}
+    }
+    service = {"apiVersion": "v1", "kind": "Service",
+               "metadata": {"name": "molit-fixture", "namespace": NS},
+               "spec": {"selector": labels, "ports": [{"port": 8080, "targetPort": 8080}]}}
+    write("fixture-manifests.json", {"apiVersion": "v1", "kind": "List", "items": [fixture, service]})
+    cmd(K + ["apply", "-f", str(OUT / "fixture-manifests.json")])
+    cmd(K + ["-n", NS, "rollout", "status", "deployment/molit-fixture", "--timeout=180s"], timeout=200)
     # Copy current deployment settings, remove ALL production refs and override test image.
     manifest = json.loads(cmd(K + ["create", "--dry-run=client", "--validate=false", "-f", "k8s/deployment.yaml", "-o", "json"]))
     manifest["metadata"]["namespace"] = NS
@@ -261,23 +380,10 @@ def main():
                 time.sleep(1)
             else:
                 raise RuntimeError("Health endpoint not reachable")
-            for i in range(5):
-                batch("cold-single", targets[:1], 1990+i*3, offset=i)
-                batch("warm-single", targets[:1], 1990+i*3, offset=i)
-            batch("same-region-4", [targets[0]]*4, 2005)
-            batch("distinct-4", targets[:4], 2008)
-            batch("distinct-8", targets[:8], 2011)
-            batch("distinct-16-overload", targets, 2014)
-            # Allow already queued shared tasks to finish before starting the soak.
-            time.sleep(15)
-            until = time.monotonic() + 180
-            wave = 0
-            while time.monotonic() < until:
-                index = (wave % 4)*4
-                batch("soak-4", targets[index:index+4], 2020+(wave//4)%2*3,
-                      ip_prefix="198.51.100.", offset=index)
-                wave += 1
-                time.sleep(2)
+            if PROFILE == "normal":
+                normal_load(targets)
+            else:
+                stress_load(targets)
         finally:
             forward.terminate()
             try:
@@ -291,14 +397,17 @@ def main():
             capture("events.json", K + ["-n", NS, "get", "events", "-o", "json"])
             capture("probes-after.prom", K + ["get", "--raw", f"/api/v1/nodes/{node}/proxy/metrics/probes"])
             capture("app.log", K + ["-n", NS, "logs", pod, "-c", "web"])
+            capture("fixture.log", K + ["-n", NS, "logs", "deployment/molit-fixture", "-c", "fixture"])
+            capture("fixture-pods.json", K + ["-n", NS, "get", "pods", "-l", "app=molit-fixture", "-o", "json"])
             summarize()
     failures = [r for r in ROWS if r["curl_exit"] != 0 or
                 (r["status"] != 200 and not (r["scenario"] == "distinct-16-overload" and
                  r["status"] == 429 and r["error_code"] == "QUOTA_EXCEEDED")) or
-                (r["status"] == 200 and (r["contracts"] != 360 or r["months"] != 36))]
+                (r["status"] == 200 and (r["contracts"] != r["requested_months"] * 10 or
+                                         r["months"] != r["requested_months"]))]
     final = json.loads((OUT/"pod-after.json").read_text())
     restarts = sum(c.get("restartCount", 0) for c in final["status"].get("containerStatuses", []))
-    logs = (OUT/"app.log").read_text().splitlines()
+    logs = (OUT/"fixture.log").read_text().splitlines()
     events = []
     for line in logs:
         if not line.startswith("{"):
@@ -331,16 +440,24 @@ def main():
     probe_failures = sum(float(l.rsplit(" ",1)[-1]) for l in probes if 'result="failed"' in l.lower() or 'result="failure"' in l.lower() or 'result="unknown"' in l.lower())
     resources = resource_summary()
     ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in final["status"].get("conditions", []))
-    result = {"request_failures": len(failures), "restarts": restarts, "ready_after": ready, "fixture_peak": peak,
+    fixture_pods = json.loads((OUT/"fixture-pods.json").read_text())["items"]
+    fixture_restarts = sum(c.get("restartCount", 0) for p in fixture_pods
+                           for c in p["status"].get("containerStatuses", []))
+    blocked = sum("blocked-external-fetch" in line for line in (OUT/"app.log").read_text().splitlines())
+    count_mismatches = {name: {"expected": expected, "actual": fixture_counts.get(name)}
+                        for name, expected in {**COLD_EXPECTED, **REPEAT_EXPECTED}.items()
+                        if fixture_counts.get(name) != expected}
+    result = {"profile": PROFILE, "request_failures": len(failures), "restarts": restarts,
+              "fixture_restarts": fixture_restarts, "fixture_count_mismatches": count_mismatches,
+              "ready_after": ready, "fixture_peak": peak,
               "resources": resources,
               "fixture_calls": len(starts), "fixture_calls_during_request_windows": fixture_counts,
               "probe_metric_present": bool(probes), "probe_failures": probe_failures if probes else None,
               "warning_events": len(warnings), "monitor_errors": MONITOR_ERRORS,
-              "blocked_external_fetches": sum(e["event"] == "blocked-external-fetch" for e in events)}
+              "blocked_external_fetches": blocked}
     write("gate.json", result)
     print(json.dumps(result), flush=True)
-    if (failures or restarts or peak != 4 or fixture_counts["cold-single"] != 180 or
-        fixture_counts["warm-single"] != 0 or fixture_counts["same-region-4"] != 36 or
+    if (failures or restarts or fixture_restarts or not 0 < peak <= 4 or count_mismatches or
         not probes or probe_failures or warnings or MONITOR_ERRORS or not ready or
         not resources["limits_verified"] or resources["samples"] < 2 or resources["oom_kill"] != 0 or
         result["blocked_external_fetches"]):
