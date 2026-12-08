@@ -16,3 +16,11 @@ PR 전용 GitHub-hosted runner의 임시 kind 클러스터에서 실행한다. �
 - localhost port-forward에서 curl TTFB 및 total, HTTP 상태, 계약 건수·월 수·응답 SHA를 JSONL로 기록. 외부 Origin/Cloudflare TTFB와 구분한다.
 - 각 프로필의 Kubernetes Summary API, cgroup CPU/throttling/memory, Probe counter, Pod 상태와 restart count, Events, 분리된 fixture 로그를 stability-results/normal 또는 stability-results/stress에 보관한다. 결과 아티팩트는 14일 보관. 미관측을 0으로 해석하지 않는다.
 - percentile은 200 응답의 nearest rank이며 소수 샘플은 SLA 근거가 아니다. 일반/극한 모두 격리 재현이며 장기 운영 또는 실제 외부 API 성능을 보증하지 않는다.
+
+## CPU 프로파일링 (진단 전용)
+
+별도 matrix Job에서 기존과 같은 kind/500m/512MiB/단일 replica/Probe 및 분리된 fixture Pod를 사용한다. 실제 standalone Node.js 프로세스에 테스트용 preload를 마운트하고 로컬 파일 명령으로 Inspector CPU 샘플링(1ms 간격)과 perf_hooks 이벤트 루프 지연(20ms 해상도)을 시작·종료한다. Inspector 포트를 열지 않으며 운영 코드 및 설정은 수정하지 않는다.
+
+- Cold 12개월 × 5지역, 동일 코호트 Warm 5회 반복, Cold 36개월 × 1지역. 별도 프로파일 파일, process.cpuUsage, ELU, 이벤트 루프 지연 및 HTTP/Kubernetes 원본 기록. Warm은 25건이고 Cold는 5건이므로 요청당 CPU로 환산하며 프로파일러 오버헤드가 섞인 응답 시간은 일반 부하 테스트의 성능 비교에 사용하지 않는다.
+- 소스 수준 보완 실험: 동일 fixture 생성기로 XML 36페이지를 미리 생성하고, 기존 parse.ts를 별도 네트워크 차단 Docker 프로세스(500m/512MiB)에서 3회 반복 실행. Node Inspector 원본과 CPU 시간·행 수를 기록. Next.js 라우팅, HTTP, 단지 필터는 포함하지 않는다.
+- V8 샘플 수는 CPU 시간 그 자체가 아니다. self/inclusive 샘플과 process.cpuUsage를 구분하며 번들된 함수의 원본 명칭이 불명확하면 소스 실험과 대조한다. 결과는 `stability-profile-...` 아티팩트에 저장한다.

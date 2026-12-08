@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+from profile_summary import summarize_profile
 import subprocess
 import sys
 import tempfile
@@ -16,12 +17,12 @@ import time
 import urllib.parse
 
 PROFILE = sys.argv[1] if len(sys.argv) == 2 else ""
-if PROFILE not in ("normal", "stress"):
-    raise SystemExit("usage: run.py normal|stress")
+if PROFILE not in ("normal", "stress", "profile"):
+    raise SystemExit("usage: run.py normal|stress|profile")
 OUT = Path("stability-results") / PROFILE
 OUT.mkdir(parents=True, exist_ok=True)
 NS = f"jip-stability-{PROFILE}"
-FIXTURE_DELAY_MS = 100 if PROFILE == "normal" else 5
+FIXTURE_DELAY_MS = 5 if PROFILE == "stress" else 100
 COLD_EXPECTED = {}
 REPEAT_EXPECTED = {}
 
@@ -178,6 +179,54 @@ def stress_load(targets):
         time.sleep(2)
 
 
+def profile_command(pod, command):
+    # Local file protocol in the isolated container. No inspector port or production access.
+    args = K + ["-n", NS, "exec", pod, "-c", "web", "--"]
+    cmd(args + ["sh", "-c", 'printf "%s" "$1" > /tmp/jip-profile/cmd.tmp && mv /tmp/jip-profile/cmd.tmp /tmp/jip-profile/cmd', "sh", command])
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        r = cmd(args + ["cat", "/tmp/jip-profile/ack"], False, 10)
+        if r.returncode == 0 and r.stdout.strip() == command:
+            return
+        if r.returncode == 0 and r.stdout.startswith("error:"):
+            raise RuntimeError(r.stdout)
+        time.sleep(.2)
+    raise RuntimeError(f"Profiler did not acknowledge {command}")
+
+
+def profile_phase(pod, label, action):
+    profile_command(pod, f"start-{label}")
+    try:
+        action()
+    finally:
+        profile_command(pod, f"stop-{label}")
+        for ext in ("cpuprofile", "json"):
+            name = f"cpu-{label}.{ext}"
+            if not capture(name, K + ["-n", NS, "exec", pod, "-c", "web", "--", "cat", f"/tmp/jip-profile/{name}"]):
+                raise RuntimeError(f"Failed to collect {name}")
+        profile = json.loads((OUT / f"cpu-{label}.cpuprofile").read_text())
+        summary = summarize_profile(profile)
+        summary["metrics"] = json.loads((OUT / f"cpu-{label}.json").read_text())
+        write(f"cpu-{label}-summary.json", summary)
+        print("CPU_PROFILE " + label + " " + json.dumps(summary, ensure_ascii=False), flush=True)
+
+
+def diagnostic_load(targets, pod):
+    # Identical 12-month cohort before/after cache warm-up. The warm profile uses
+    # five waves for more samples; normalize CPU time by request count.
+    COLD_EXPECTED["profile-cold-12mo-5"] = 60
+    COLD_EXPECTED["profile-cold-36mo-1"] = 36
+    REPEAT_EXPECTED["profile-warm-12mo-5"] = 0
+    profile_phase(pod, "cold-12mo-5",
+                  lambda: batch("profile-cold-12mo-5", targets[:5], months=12))
+    def warm():
+        for _ in range(5):
+            batch("profile-warm-12mo-5", targets[:5], months=12)
+    profile_phase(pod, "warm-12mo-5", warm)
+    profile_phase(pod, "cold-36mo-1",
+                  lambda: batch("profile-cold-36mo-1", targets[5:6], months=36))
+
+
 def monitor(pod, node):
     iteration = 0
     while not STOP.is_set():
@@ -303,6 +352,7 @@ def main():
         "requests": "no real upstream credentials; localhost port-forward",
         "normal": "1/3/12 complete calendar months, 1/5/10 concurrent requests, cold and immediate repeat; two 60s mixed stages with 5s think time",
         "stress": "36 complete calendar months, 1/4/8/16 concurrent requests; at least 180s repeated load",
+        "diagnostic": "CPU sampling enabled only in profile mode; cold 12mo x 5, five warm waves of same cohort, cold 36mo x 1. Profile latency is diagnostic only.",
         "mix_assumption": "70/20/10 percent 1/3/12 month durations, not measured user behavior",
         "latency_assumption": "100ms normal / 5ms stress, not measured external MOLIT latency",
         "cold": "nonoverlapping district/month keys; verify actual fixture request counts",
@@ -315,6 +365,8 @@ def main():
     cmd(K + ["-n", NS, "create", "configmap", "fixture",
              "--from-file=mock.mjs=scripts/stability/mock.mjs",
              "--from-file=server.mjs=scripts/stability/server.mjs",
+             "--from-file=fixture-xml.mjs=scripts/stability/fixture-xml.mjs",
+             "--from-file=cpu-profile.mjs=scripts/stability/cpu-profile.mjs",
              f"--from-file=targets.json={OUT / 'targets.json'}"])
     labels = {"app": "molit-fixture"}
     fixture = {
@@ -357,7 +409,8 @@ def main():
     container["imagePullPolicy"] = "Never"
     container.pop("envFrom", None)
     container["env"] = [{"name": "DATA_GO_KR_SERVICE_KEY", "value": "isolated-fixture-only"},
-                        {"name": "NODE_OPTIONS", "value": "--import=/fixture/mock.mjs"},
+                        {"name": "NODE_OPTIONS", "value": "--import=/fixture/mock.mjs" +
+                         (" --import=/fixture/cpu-profile.mjs" if PROFILE == "profile" else "")},
                         {"name": "NEXT_TELEMETRY_DISABLED", "value": "1"}]
     container["volumeMounts"] = [{"name": "fixture", "mountPath": "/fixture", "readOnly": True}]
     write("isolated-deployment.json", manifest)
@@ -382,8 +435,10 @@ def main():
                 raise RuntimeError("Health endpoint not reachable")
             if PROFILE == "normal":
                 normal_load(targets)
-            else:
+            elif PROFILE == "stress":
                 stress_load(targets)
+            else:
+                diagnostic_load(targets, pod)
         finally:
             forward.terminate()
             try:

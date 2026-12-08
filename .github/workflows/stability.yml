@@ -26,6 +26,10 @@ jobs:
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [load, profile]
     env:
       CI: 'true'
       NEXT_TELEMETRY_DISABLED: '1'
@@ -56,6 +60,7 @@ jobs:
           ./kind create cluster --name jip-stability --kubeconfig "$KUBECONFIG" --image kindest/node:v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a --wait 180s
           ./kind load docker-image jip-stability:local --name jip-stability
       - name: Run normal and stress profiles on separate fresh pods
+        if: matrix.mode == 'load'
         shell: bash
         run: |
           set +e
@@ -68,11 +73,28 @@ jobs:
           python3 scripts/stability/run.py stress
           stress=$?
           if [ "$normal" -ne 0 ] || [ "$stress" -ne 0 ]; then exit 1; fi
+      - name: Sample application CPU and event loop
+        if: matrix.mode == 'profile'
+        run: python3 scripts/stability/run.py profile
+      - name: Profile unchanged parser source in isolated Docker process
+        if: always() && matrix.mode == 'profile'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p stability-results/source-profile
+          docker build --platform linux/amd64 --target deps -t jip-profile-deps:local .
+          docker run --rm --network none --cpus 0.5 --memory 512m --memory-swap 512m \
+            --user "$(id -u):$(id -g)" \
+            -v "$PWD/src/lib/rent:/app/src/lib/rent:ro" \
+            -v "$PWD/scripts/stability:/app/scripts/stability:ro" \
+            -v "$PWD/stability-results/source-profile:/out" \
+            jip-profile-deps:local node --experimental-strip-types /app/scripts/stability/parse-profile.mjs
+          python3 scripts/stability/profile_summary.py stability-results/source-profile/source.cpuprofile stability-results/source-profile/source-summary.json
       - name: Upload raw measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: stability-${{ github.run_id }}-${{ github.run_attempt }}
+          name: stability-${{ matrix.mode }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: stability-results/
           if-no-files-found: warn
           retention-days: 14
