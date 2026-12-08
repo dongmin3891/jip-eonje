@@ -142,6 +142,58 @@ def summarize():
     return summaries
 
 
+def resource_summary():
+    rows = []
+    path = OUT / "cgroup.jsonl"
+    for line in path.read_text().splitlines() if path.exists() else []:
+        raw = json.loads(line)
+        parts = {}
+        current = None
+        for entry in raw["stdout"].splitlines():
+            if entry.startswith("==="):
+                current = entry[3:]
+                parts[current] = []
+            elif current:
+                parts[current].append(entry)
+        try:
+            quota, period = map(int, parts["cpu.max"][0].split())
+            memory_limit = int(parts["memory.max"][0])
+            memory = int(parts["memory.current"][0])
+            cpu = {k: int(v) for k, v in (x.split() for x in parts["cpu.stat"])}
+            memory_events = {k: int(v) for k, v in (x.split() for x in parts["memory.events"])}
+            rows.append({"ts": raw["ts"], "cpu_millicore_limit": quota / period * 1000,
+                         "memory_limit_bytes": memory_limit, "memory_current_bytes": memory,
+                         "memory_peak_bytes": int(parts["memory.peak"][0]) if parts.get("memory.peak") and
+                         parts["memory.peak"][0].isdigit() else None,
+                         "cpu": cpu, "memory_events": memory_events})
+        except (KeyError, ValueError, IndexError, ZeroDivisionError):
+            append("collection-errors.jsonl", {"ts": raw["ts"], "error": "Unable to parse cgroup v2 counters"})
+    rates = []
+    for first, last in zip(rows, rows[1:]):
+        seconds = (datetime.datetime.fromisoformat(last["ts"]) -
+                   datetime.datetime.fromisoformat(first["ts"])).total_seconds()
+        used = last["cpu"]["usage_usec"] - first["cpu"]["usage_usec"]
+        if seconds > 0 and used >= 0:
+            rates.append(used / (seconds * 1000))
+    peaks = [r["memory_peak_bytes"] for r in rows if r["memory_peak_bytes"] is not None]
+    summary = {"samples": len(rows), "limits_verified": bool(rows) and all(
+        r["cpu_millicore_limit"] == 500 and r["memory_limit_bytes"] == 512 * 1024 * 1024 for r in rows),
+        "peak_sampled_cpu_millicores": max(rates, default=None),
+        "peak_sampled_memory_current_mib": max((r["memory_current_bytes"] / 1048576 for r in rows), default=None),
+        "cgroup_memory_peak_mib": max(peaks) / 1048576 if peaks else None,
+        "cpu_throttled_periods_delta": None, "cpu_throttled_usec_delta": None,
+        "cpu_periods_delta": None, "oom_kill": None}
+    if len(rows) >= 2:
+        for output, counter in (("cpu_throttled_periods_delta", "nr_throttled"),
+                                ("cpu_throttled_usec_delta", "throttled_usec"),
+                                ("cpu_periods_delta", "nr_periods")):
+            summary[output] = rows[-1]["cpu"].get(counter, 0) - rows[0]["cpu"].get(counter, 0)
+        summary["oom_kill"] = max(r["memory_events"].get("oom_kill", 0) for r in rows)
+    write("resource-summary.json", summary)
+    print(json.dumps(summary), flush=True)
+    return summary
+
+
 def main():
     if not os.environ.get("CI") or not os.environ.get("KUBECONFIG"):
         raise RuntimeError("Run only on disposable CI with explicit KUBECONFIG")
@@ -277,7 +329,10 @@ def main():
     warnings = [e for e in event_data.get("items", []) if e.get("reason") in ("Unhealthy", "Killing", "OOMKilling")]
     # Only call zero probe failures when the metric is actually present; retain events and raw scrape.
     probe_failures = sum(float(l.rsplit(" ",1)[-1]) for l in probes if 'result="failed"' in l.lower() or 'result="failure"' in l.lower() or 'result="unknown"' in l.lower())
-    result = {"request_failures": len(failures), "restarts": restarts, "fixture_peak": peak,
+    resources = resource_summary()
+    ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in final["status"].get("conditions", []))
+    result = {"request_failures": len(failures), "restarts": restarts, "ready_after": ready, "fixture_peak": peak,
+              "resources": resources,
               "fixture_calls": len(starts), "fixture_calls_during_request_windows": fixture_counts,
               "probe_metric_present": bool(probes), "probe_failures": probe_failures if probes else None,
               "warning_events": len(warnings), "monitor_errors": MONITOR_ERRORS,
@@ -286,7 +341,9 @@ def main():
     print(json.dumps(result), flush=True)
     if (failures or restarts or peak != 4 or fixture_counts["cold-single"] != 180 or
         fixture_counts["warm-single"] != 0 or fixture_counts["same-region-4"] != 36 or
-        not probes or probe_failures or warnings or MONITOR_ERRORS or result["blocked_external_fetches"]):
+        not probes or probe_failures or warnings or MONITOR_ERRORS or not ready or
+        not resources["limits_verified"] or resources["samples"] < 2 or resources["oom_kill"] != 0 or
+        result["blocked_external_fetches"]):
         raise RuntimeError("Stability gate failed; inspect raw measurements before deployment")
 
 
