@@ -77,6 +77,32 @@ describe("실거래 XML", () => {
     });
   });
 
+  it("단일 item 및 XML entity를 기존과 동일하게 처리한다", () => {
+    const single = SAMPLE.replace(/<item>[\s\S]*?<\/item>/, "")
+      .replace("<totalCount>2</totalCount>", "<totalCount>1</totalCount>")
+      .replace("<aptNm>창신동아파트</aptNm>", "<aptNm>A &amp; B &#xAC00;</aptNm>");
+    const page = parseMolitXml(single);
+    expect(page.totalCount).toBe(1);
+    expect(page.items).toHaveLength(1);
+    expect(page.items[0]).toMatchObject({
+      aptNm: "A & B 가", cancelled: true, roadCompact: "지봉로5길7",
+    });
+  });
+
+  it.each([
+    ["22", "QUOTA_EXCEEDED"],
+    ["31", "KEY_INVALID"],
+    ["32", "KEY_INVALID"],
+  ])("중첩 오류 응답 %s의 분류를 유지한다", (reason, expected) => {
+    const xml = `<OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>${reason}</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse>`;
+    expect(() => parseMolitXml(xml)).toThrow(MolitError);
+    try {
+      parseMolitXml(xml);
+    } catch (error) {
+      expect((error as MolitError).code).toBe(expected);
+    }
+  });
+
   it("인증키 오류 30은 키 문제로 올리고 원문 키를 담지 않는다", () => {
     const xml = `<?xml version="1.0" encoding="UTF-8"?>
       <OpenAPI_ServiceResponse>

@@ -24,3 +24,7 @@ PR 전용 GitHub-hosted runner의 임시 kind 클러스터에서 실행한다. �
 - Cold 12개월 × 5지역, 동일 코호트 Warm 5회 반복, Cold 36개월 × 1지역. 별도 프로파일 파일, process.cpuUsage, ELU, 이벤트 루프 지연 및 HTTP/Kubernetes 원본 기록. Warm은 25건이고 Cold는 5건이므로 요청당 CPU로 환산하며 프로파일러 오버헤드가 섞인 응답 시간은 일반 부하 테스트의 성능 비교에 사용하지 않는다.
 - 소스 수준 보완 실험: 동일 fixture 생성기로 XML 36페이지를 미리 생성하고, 기존 parse.ts를 별도 네트워크 차단 Docker 프로세스(500m/512MiB)에서 3회 반복 실행. Node Inspector 원본과 CPU 시간·행 수를 기록. Next.js 라우팅, HTTP, 단지 필터는 포함하지 않는다.
 - V8 샘플 수는 CPU 시간 그 자체가 아니다. self/inclusive 샘플과 process.cpuUsage를 구분하며 번들된 함수의 원본 명칭이 불명확하면 소스 실험과 대조한다. 결과는 `stability-profile-...` 아티팩트에 저장한다.
+
+## 파서 경량화 A/B
+
+기존 콜백은 XML 경로 문자열(jPath)을 사용하지 않는다. fast-xml-parser 5.12.0의 `jPath: false` 옵션으로 불필요한 경로 문자열 생성을 줄이는 후보를 검증한다. 파서 버전, 엔티티 디코딩, 인증 오류 처리, 주소 매칭, 캐시·동시성, 리소스 제한은 변경하지 않는다. 같은 Node.js 컨테이너에서 고정 커밋의 parse.ts와 변경본을 동일 XML 36페이지로 6쌍 교차 실행하고, CPU/elapsed 원본 및 정상·오류 응답의 결과 동등성을 기록한다. 프로파일러 없는 독립 파서 실험이며 HTTP 성능이나 운영 성과를 보장하지 않는다. `parser-ab/parse-ab.json`을 확인한 후 개선 채택 여부를 결정한다.

@@ -38,6 +38,9 @@ export type ParsedPage = {
 
 const parser = new XMLParser({
   ignoreAttributes: true,
+  // Callbacks only use the tag name/value, not the stringified XML path.
+  // Keep all parsing and entity/error handling semantics intact.
+  jPath: false,
   isArray: (name) => name === "item",
   trimValues: false,
   parseTagValue: false,
