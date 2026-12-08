@@ -1,0 +1,69 @@
+name: Isolated Kubernetes stability
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'src/lib/rent/**'
+      - 'src/app/api/rent/**'
+      - 'src/app/api/health/**'
+      - 'scripts/stability/**'
+      - 'k8s/deployment.yaml'
+      - 'Dockerfile'
+      - 'package*.json'
+      - '.github/workflows/stability.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stability-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  isolated:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      KUBECONFIG: ${{ runner.temp }}/jip-stability-kubeconfig
+      CI: 'true'
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build production image locally
+        run: docker build --platform linux/amd64 -t jip-stability:local .
+      - name: Create dedicated disposable cluster
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p stability-results
+          cd "$RUNNER_TEMP"
+          base=https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0
+          curl -fsSLO "$base/kind-linux-amd64"
+          curl -fsSLO "$base/kind-linux-amd64.sha256sum"
+          sha256sum -c kind-linux-amd64.sha256sum
+          chmod +x kind-linux-amd64
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          mv kind-linux-amd64 kind
+          ./kind create cluster --name jip-stability --kubeconfig "$KUBECONFIG" --image kindest/node:v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a --wait 180s
+          ./kind load docker-image jip-stability:local --name jip-stability
+      - name: Run isolated HTTP and Kubernetes measurements
+        run: python3 scripts/stability/run.py
+      - name: Upload raw measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stability-${{ github.run_id }}-${{ github.run_attempt }}
+          path: stability-results/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Delete only disposable cluster
+        if: always()
+        run: |
+          if [ -x "$RUNNER_TEMP/kind" ]; then
+            "$RUNNER_TEMP/kind" delete cluster --name jip-stability --kubeconfig "$KUBECONFIG"
+          fi
