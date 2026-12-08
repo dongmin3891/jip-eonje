@@ -27,13 +27,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      KUBECONFIG: ${{ runner.temp }}/jip-stability-kubeconfig
       CI: 'true'
       NEXT_TELEMETRY_DISABLED: '1'
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Set isolated kubeconfig path
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'KUBECONFIG=%s/jip-stability-kubeconfig\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Build production image locally
         run: docker build --platform linux/amd64 -t jip-stability:local .
       - name: Create dedicated disposable cluster
@@ -64,6 +68,6 @@ jobs:
       - name: Delete only disposable cluster
         if: always()
         run: |
-          if [ -x "$RUNNER_TEMP/kind" ]; then
+          if [ -n "${KUBECONFIG:-}" ] && [ -x "$RUNNER_TEMP/kind" ]; then
             "$RUNNER_TEMP/kind" delete cluster --name jip-stability --kubeconfig "$KUBECONFIG"
           fi
