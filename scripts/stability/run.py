@@ -137,9 +137,9 @@ def normal_load(targets):
             name = f"normal-{count}mo-{users}"
             cold_name, repeat_name = f"{name}-cold", f"{name}-repeat"
             COLD_EXPECTED[cold_name] = users * count
-            # 120 keys exceed the 72-key cache; a repeat is not necessarily warm.
-            if users * count <= 72:
-                REPEAT_EXPECTED[repeat_name] = 0
+            # All normal cohorts fit within the candidate 144-key / 144,000-row cap.
+            # The fixture count proves reuse; the gate must not silently accept a miss.
+            REPEAT_EXPECTED[repeat_name] = 0
             batch(cold_name, cohort, months=count, end_offset=end_offset)
             batch(repeat_name, cohort, months=count, end_offset=end_offset)
             time.sleep(2)
@@ -356,7 +356,7 @@ def main():
         "mix_assumption": "70/20/10 percent 1/3/12 month durations, not measured user behavior",
         "latency_assumption": "100ms normal / 5ms stress, not measured external MOLIT latency",
         "cold": "nonoverlapping district/month keys; verify actual fixture request counts",
-        "repeat": "immediate repeat; 12 months x 10 regions exceeds cache capacity",
+        "repeat": "immediate repeat; candidate cache holds 144 keys and 144,000 rows; normal 120-key cohort must not refetch",
         "rate_limit": "synthetic client IPs in test address ranges, no operating traffic",
         "percentile": "nearest rank over successful HTTP 200; small samples not SLO evidence",
     })

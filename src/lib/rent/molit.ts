@@ -12,11 +12,12 @@ const RECENT_TTL_MS = 6 * 60 * 60 * 1000;
 const STABLE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MONTH_CONCURRENCY = 4;
 
-// 36개월 × 1,000행 기준 두 범위를 보관할 수 있는 초기 운영 가드레일.
+// 12개월 × 10지역 × 1,000행의 합성 일반 부하를 담되 상한은 유지한다.
 // 행 수는 메모리 바이트의 근사치이며 실제 메모리 한도는 별도 검증한다.
-const MAX_CACHE_MONTHS = 72;
-const MAX_CACHE_ROWS = 72_000;
-const MAX_PENDING_MONTHS = 32;
+const MAX_CACHE_MONTHS = 144;
+const MAX_CACHE_ROWS = 144_000;
+// 동시 HTTP 10개 × 월별 worker 4개 - 실행 슬롯 4개. 실행 동시성은 유지한다.
+const MAX_PENDING_MONTHS = 36;
 
 const monthCache = new TtlLruCache<PublicDeal[]>(MAX_CACHE_MONTHS, MAX_CACHE_ROWS);
 const monthLimiter = new TaskLimiter(MONTH_CONCURRENCY, MAX_PENDING_MONTHS);

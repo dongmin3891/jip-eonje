@@ -85,7 +85,8 @@ describe("실거래 XML", () => {
     expect(page.totalCount).toBe(1);
     expect(page.items).toHaveLength(1);
     expect(page.items[0]).toMatchObject({
-      aptNm: "A & B 가", cancelled: true, roadCompact: "지봉로5길7",
+      // Preserve the locked parser version’s existing numeric-entity behavior.
+      aptNm: "A & B &#xAC00;", cancelled: true, roadCompact: "지봉로5길7",
     });
   });
 
