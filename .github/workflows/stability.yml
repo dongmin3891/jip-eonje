@@ -1,0 +1,126 @@
+name: Isolated Kubernetes stability
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'src/lib/rent/**'
+      - 'src/app/api/rent/**'
+      - 'src/app/api/health/**'
+      - 'scripts/stability/**'
+      - 'k8s/deployment.yaml'
+      - 'Dockerfile'
+      - 'package*.json'
+      - '.github/workflows/stability.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stability-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  isolated:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [load, profile]
+    env:
+      CI: 'true'
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Set isolated kubeconfig path
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'KUBECONFIG=%s/jip-stability-kubeconfig\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Build production image locally
+        run: docker build --platform linux/amd64 -t jip-stability:local .
+      - name: Create dedicated disposable cluster
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p stability-results
+          cd "$RUNNER_TEMP"
+          base=https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0
+          curl -fsSLO "$base/kind-linux-amd64"
+          curl -fsSLO "$base/kind-linux-amd64.sha256sum"
+          sha256sum -c kind-linux-amd64.sha256sum
+          chmod +x kind-linux-amd64
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          mv kind-linux-amd64 kind
+          ./kind create cluster --name jip-stability --kubeconfig "$KUBECONFIG" --image kindest/node:v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a --wait 180s
+          ./kind load docker-image jip-stability:local --name jip-stability
+      - name: Run normal and stress profiles on separate fresh pods
+        if: matrix.mode == 'load'
+        shell: bash
+        run: |
+          set +e
+          python3 scripts/stability/run.py normal
+          normal=$?
+          # The workflow owns this disposable cluster and namespace only.
+          kubectl --context=kind-jip-stability delete namespace jip-stability-normal --ignore-not-found --timeout=90s
+          cleanup=$?
+          if [ "$cleanup" -ne 0 ]; then exit "$cleanup"; fi
+          python3 scripts/stability/run.py stress
+          stress=$?
+          if [ "$normal" -ne 0 ] || [ "$stress" -ne 0 ]; then exit 1; fi
+      - name: Sample application CPU and event loop
+        if: matrix.mode == 'profile'
+        run: python3 scripts/stability/run.py profile
+      - name: Profile unchanged parser source in isolated Docker process
+        if: always() && matrix.mode == 'profile'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p stability-results/source-profile
+          docker build --platform linux/amd64 --target deps -t jip-profile-deps:local .
+          docker run --rm --network none --cpus 0.5 --memory 512m --memory-swap 512m \
+            --user "$(id -u):$(id -g)" \
+            -v "$PWD/src/lib/rent:/app/src/lib/rent:ro" \
+            -v "$PWD/scripts/stability:/app/scripts/stability:ro" \
+            -v "$PWD/stability-results/source-profile:/out" \
+            jip-profile-deps:local node --experimental-strip-types /app/scripts/stability/parse-profile.mjs
+          python3 scripts/stability/profile_summary.py stability-results/source-profile/source.cpuprofile stability-results/source-profile/source-summary.json
+      - name: Compare parser CPU with the pinned pre-change source
+        if: always() && matrix.mode == 'profile'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p stability-results/parser-ab
+          src="$(mktemp -d)"
+          trap 'rm -rf "$src"' EXIT
+          chmod 755 "$src"
+          cp -a src/lib/rent/. "$src/"
+          git show ad122edc3d1672a2811c3c5b16d10f6a9eaa8bba:src/lib/rent/parse.ts > "$src/parse-before.ts"
+          chmod 644 "$src/parse-before.ts"
+          docker build --platform linux/amd64 --target deps -t jip-profile-deps:local .
+          docker run --rm --network none --cpus 0.5 --memory 512m --memory-swap 512m \
+            --user "$(id -u):$(id -g)" \
+            -v "$src:/app/src/lib/rent:ro" \
+            -v "$PWD/scripts/stability:/app/scripts/stability:ro" \
+            -v "$PWD/stability-results/parser-ab:/out" \
+            jip-profile-deps:local node --expose-gc --experimental-strip-types /app/scripts/stability/parse-compare.mjs
+      - name: Upload raw measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stability-${{ matrix.mode }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: stability-results/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Delete only disposable cluster
+        if: always()
+        run: |
+          if [ -n "${KUBECONFIG:-}" ] && [ -x "$RUNNER_TEMP/kind" ]; then
+            "$RUNNER_TEMP/kind" delete cluster --name jip-stability --kubeconfig "$KUBECONFIG"
+          fi

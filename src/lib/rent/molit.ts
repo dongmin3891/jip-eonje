@@ -4,31 +4,44 @@ import type { Complex } from "@/lib/complexes";
 import { matchesComplex } from "@/lib/rent/match";
 import { fetchMolitMonth } from "@/lib/rent/molit-client";
 import { isRecentMonth } from "@/lib/rent/period";
-import type { PublicDeal } from "@/lib/rent/parse";
+import { MolitError, type PublicDeal } from "@/lib/rent/parse";
+import { QueueFullError, TaskLimiter, TtlLruCache } from "@/lib/rent/runtime-control";
 import type { RentContract } from "@/lib/rent/types";
 
 const RECENT_TTL_MS = 6 * 60 * 60 * 1000;
 const STABLE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MONTH_CONCURRENCY = 4;
 
-type CacheEntry = { expires: number; items: PublicDeal[] };
+// 12개월 × 10지역 × 1,000행의 합성 일반 부하를 담되 상한은 유지한다.
+// 행 수는 메모리 바이트의 근사치이며 실제 메모리 한도는 별도 검증한다.
+const MAX_CACHE_MONTHS = 144;
+const MAX_CACHE_ROWS = 144_000;
+// 동시 HTTP 10개 × 월별 worker 4개 - 실행 슬롯 4개. 실행 동시성은 유지한다.
+const MAX_PENDING_MONTHS = 36;
 
-const monthCache = new Map<string, CacheEntry>();
+const monthCache = new TtlLruCache<PublicDeal[]>(MAX_CACHE_MONTHS, MAX_CACHE_ROWS);
+const monthLimiter = new TaskLimiter(MONTH_CONCURRENCY, MAX_PENDING_MONTHS);
 const inFlight = new Map<string, Promise<PublicDeal[]>>();
 
 async function fetchMonth(lawdCd: string, yyyymm: string, serviceKey: string): Promise<PublicDeal[]> {
   const cacheKey = `${lawdCd}:${yyyymm}`;
   const cached = monthCache.get(cacheKey);
-  if (cached && cached.expires > Date.now()) return cached.items;
+  if (cached) return cached;
 
   const pending = inFlight.get(cacheKey);
   if (pending) return pending;
 
-  const request = fetchMolitMonth(lawdCd, yyyymm, serviceKey)
+  const request = monthLimiter.run(() => fetchMolitMonth(lawdCd, yyyymm, serviceKey))
     .then((items) => {
       const ttl = isRecentMonth(yyyymm) ? RECENT_TTL_MS : STABLE_TTL_MS;
-      monthCache.set(cacheKey, { items, expires: Date.now() + ttl });
+      monthCache.set(cacheKey, items, ttl, items.length);
       return items;
+    })
+    .catch((error: unknown) => {
+      if (error instanceof QueueFullError) {
+        throw new MolitError("QUOTA_EXCEEDED", "동시에 조회하는 요청이 많습니다. 잠시 뒤에 다시 시도해 주세요.");
+      }
+      throw error;
     })
     .finally(() => {
       inFlight.delete(cacheKey);
@@ -40,11 +53,17 @@ async function fetchMonth(lawdCd: string, yyyymm: string, serviceKey: string): P
 async function mapLimit<T, R>(items: T[], limit: number, task: (item: T) => Promise<R>): Promise<R[]> {
   const results = new Array<R>(items.length);
   let cursor = 0;
+  let failed = false;
   async function worker() {
-    while (cursor < items.length) {
+    while (!failed && cursor < items.length) {
       const index = cursor;
       cursor += 1;
-      results[index] = await task(items[index]);
+      try {
+        results[index] = await task(items[index]);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
     }
   }
   const workers = Math.min(limit, items.length);
@@ -55,10 +74,12 @@ async function mapLimit<T, R>(items: T[], limit: number, task: (item: T) => Prom
 async function getComplexDeals(complex: Complex, months: string[], serviceKey: string): Promise<PublicDeal[]> {
   const uniqueMonths = [...new Set(months)];
   if (uniqueMonths.length === 0) return [];
-  const pages = await mapLimit(uniqueMonths, MONTH_CONCURRENCY, (month) =>
-    fetchMonth(complex.lawdCd, month, serviceKey),
-  );
-  return pages.flat().filter((deal) => matchesComplex(deal, complex));
+  // 각 월을 받는 즉시 해당 단지 계약만 남겨 요청이 지역 전체 행을 오래 참조하지 않게 한다.
+  const pages = await mapLimit(uniqueMonths, MONTH_CONCURRENCY, async (month) => {
+    const deals = await fetchMonth(complex.lawdCd, month, serviceKey);
+    return deals.filter((deal) => matchesComplex(deal, complex));
+  });
+  return pages.flat();
 }
 
 /**
